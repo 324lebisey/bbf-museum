@@ -496,6 +496,73 @@ function AdminRanking() {
 }
 
 
+function AdminCompletion() {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const load = async () => {
+    if (loading) return;
+    setLoading(true);
+    setError('');
+    setData(null);
+    try {
+      const res = await fetch('/api/tongdok?completion=true&admin=' + encodeURIComponent(ADMIN_KEY), { cache: 'no-store' });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || '완독자 조회 실패');
+      setData(result);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <section className="bg-[#121215] border border-[#1F1F23] rounded-2xl p-4 md:p-6 mb-6">
+      <button type="button" onClick={() => { setOpen(!open); if (!open && !data) load(); }} aria-expanded={open} className="w-full text-left font-bold text-[#FFB366]">
+        ✓ 100% 완독자 명단 {open ? '▴' : '▾'}
+      </button>
+      {open && (
+        <div className="mt-4">
+          <div className="flex justify-end mb-4">
+            <button type="button" onClick={load} disabled={loading} className="bg-[#E67E22] text-white rounded-lg px-4 py-2 text-sm font-bold disabled:opacity-50">
+              {loading ? '조회 중…' : '새로 조회'}
+            </button>
+          </div>
+          {error && <p role="alert" className="text-sm text-red-400 mb-3">{error}</p>}
+          {data && (
+            <>
+              <h2 className="text-lg font-bold text-[#F3F4F6] mb-1">총 {data.total}명 · {data.groups.length}개조</h2>
+              <p className="text-xs text-[#A1A1AA] mb-3">{data.readingDays}통독일 모두 체크 · 현재 명단 기준 · 완독자 없는 조 제외</p>
+              <p className="text-xs text-[#71717A] mb-3">집계: {new Date(data.updatedAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}</p>
+              {data.total === 0 ? <p className="text-sm text-[#A1A1AA]">완독자가 없습니다.</p> : (
+                <div className="overflow-auto max-h-[65vh]">
+                  <table className="w-full text-sm text-left">
+                    <thead className="sticky top-0 bg-[#18181C] text-[#A1A1AA]">
+                      <tr><th className="p-2 whitespace-nowrap">조</th><th className="p-2 whitespace-nowrap">인원</th><th className="p-2">완독자</th></tr>
+                    </thead>
+                    <tbody>
+                      {data.groups.map(g => (
+                        <tr key={g.groupId} className="border-b border-[#27272A] align-top">
+                          <td className="p-2 font-bold whitespace-nowrap text-[#FFB366]">{g.groupId}조</td>
+                          <td className="p-2 whitespace-nowrap">{g.names.length}명</td>
+                          <td className="p-2 leading-relaxed break-words">{g.names.join(', ')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function GroupDashboard() {
   const router = useRouter();
   const { id: queryId } = router.query;
@@ -539,6 +606,8 @@ export default function GroupDashboard() {
   const [isAdmin, setIsAdmin] = useState(false);
   // 이 조가 체크판 잠금 조인가 (서버 GET 응답의 checkLock). 본인 조 데이터일 때만 갱신.
   const [checkLock, setCheckLock] = useState(false);
+  // 서버 확인 전에도 읽기 전용으로 시작한다.
+  const [checkingSuspended, setCheckingSuspended] = useState(true);
   // 인증된 조장 PIN. null이면 미인증. localStorage에서 mount 후에 읽는다(hydration 불일치 방지).
   const [leaderPin, setLeaderPin] = useState(null);
 
@@ -687,6 +756,7 @@ export default function GroupDashboard() {
       //   (타 조 갤러리 순회 데이터로는 절대 채우지 않음 / 입력 중인 내용은 덮어쓰지 않음)
       if (String(targetGroupId) === String(groupId)) {
         setCheckLock(result.checkLock === true); // 잠금 여부는 우리 조 것만 신뢰
+        setCheckingSuspended(result.checkingSuspended !== false);
         const currentNames = result.members.map(m => m.name).join(', ');
         setMemberInput(prev => (prev.trim() === '' ? currentNames : prev));
       }
@@ -789,7 +859,7 @@ export default function GroupDashboard() {
   };
 
   const handleCheckboxToggle = async (memberName, dateStr, isChecked) => {
-    if (!groupId) return;
+    if (!groupId || checkingSuspended) return;
 
     try {
       const response = await fetch(`/api/tongdok?groupId=${groupId}`, {
@@ -806,6 +876,11 @@ export default function GroupDashboard() {
       if (response.ok) {
         await fetchData(groupId);
         await fetchGlobalProgress(currentMonthParam());
+      } else if (response.status === 409) {
+        const result = await response.json();
+        if (result.checkingSuspended) setCheckingSuspended(true);
+        alert(result.error || '성경통독 체크가 중단되었습니다.');
+        await fetchData(groupId);
       } else if (response.status === 403) {
         // 잠금 조인데 PIN이 없거나 틀림(조장이 PIN을 바꿨을 수도 있다) → 세션 폐기 후 재인증 유도.
         clearLeaderPin();
@@ -1146,7 +1221,7 @@ export default function GroupDashboard() {
           {/* ── 체크판 잠금: 인증 버튼 ↔ 조장 모드 배지가 '같은 자리'에서 전환된다 ──
               잠금 조에서 미인증이면 버튼, 인증 후엔 배지. 상태를 추론하게 두지 않는다(정본 §4.9).
               잠금 신청을 하지 않은 조는 checkLock=false라 둘 다 렌더되지 않는다. */}
-          {checkLock && !leaderPin && (
+          {!checkingSuspended && checkLock && !leaderPin && (
             <div className="mt-3">
               <button
                 onClick={handleUnlockCheckboard}
@@ -1156,7 +1231,7 @@ export default function GroupDashboard() {
               </button>
             </div>
           )}
-          {leaderPin && (
+          {!checkingSuspended && leaderPin && (
             <div className="mt-3 inline-block text-xs font-bold tracking-widest text-[#FFB366] border border-[#FFB366]/40 bg-[#FFB366]/10 px-3 py-1 rounded-full">
               🔓 {groupId}조 조장 모드
               <button onClick={clearLeaderPin} className="ml-2 underline text-[#A1A1AA] hover:text-[#F3F4F6]">해제</button>
@@ -1165,6 +1240,7 @@ export default function GroupDashboard() {
         </header>
 
         {isAdmin && <AdminRanking />}
+        {isAdmin && <AdminCompletion />}
 
 
         <div className="flex justify-center gap-1 mb-6 bg-[#121215] p-1.5 rounded-xl border border-[#1F1F23] max-w-md mx-auto">
@@ -1404,6 +1480,12 @@ export default function GroupDashboard() {
               <button onClick={handleRegisterMembers} className="bg-[#E67E22] hover:bg-[#D35400] text-white px-5 py-2.5 rounded-xl text-sm font-bold transition-colors shadow-lg shadow-[#E67E22]/10">명단 저장</button>
             </div>
 
+            {checkingSuspended && (
+              <p role="status" className="mb-3 text-sm font-medium text-[#FFB366]">
+                성경통독 체크가 중단되었습니다. 기존 기록은 열람할 수 있습니다.
+              </p>
+            )}
+
             {/* 통독 범위 툴팁 사용 안내 — 글자 크기: text-xs(12px)에서 20% 키운 14.4px */}
             <div className="mb-3 flex items-center gap-1.5 text-[#71717A]" style={{ fontSize: '14.4px' }}>
               <span>📖</span>
@@ -1501,9 +1583,9 @@ export default function GroupDashboard() {
                               <input
                                 type="checkbox"
                                 checked={isChecked}
-                                disabled={checkLock && !leaderPin}
+                                disabled={checkingSuspended || (checkLock && !leaderPin)}
                                 onChange={(e) => handleCheckboxToggle(member.name, dateStr, e.target.checked)}
-                                className={'accent-[#E67E22] h-4 w-4 rounded border-[#27272A] bg-[#18181C] ' + (checkLock && !leaderPin ? 'cursor-not-allowed opacity-40' : 'cursor-pointer')}
+                                className={'accent-[#E67E22] h-4 w-4 rounded border-[#27272A] bg-[#18181C] ' + (checkingSuspended ? 'cursor-default' : checkLock && !leaderPin ? 'cursor-not-allowed opacity-40' : 'cursor-pointer')}
                               />
                             </td>
                           );
