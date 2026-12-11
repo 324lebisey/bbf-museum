@@ -1,5 +1,8 @@
 import { neon } from '@neondatabase/serverless';
 
+// 3기 체크 중단: 재개가 필요할 때만 서버 환경변수를 false로 설정한다.
+const CHECKING_SUSPENDED = process.env.BBF_CHECKING_SUSPENDED !== 'false';
+
 // ── GroupDashboard.js와 동일한 로직 (일차 계산 + 비활성 판정) ──
 const TOTAL_DAYS_BY_MONTH = { '7월': 27, '8월': 26, '9월': 26, '10월': 27, '11월': 23 };
 const TOTAL_150_DAYS = Object.values(TOTAL_DAYS_BY_MONTH).reduce((sum, days) => sum + days, 0); // 129 통독일
@@ -76,6 +79,15 @@ const rankingDates = MONTH_ORDER.flatMap(m =>
 );
 let rankingCache = null;
 
+function buildCompletionGroups(rows) {
+  const byGroup = new Map(ALL_GROUP_IDS.map(id => [id, new Set()]));
+  for (const row of rows) {
+    if (byGroup.has(row.group_id)) byGroup.get(row.group_id).add(row.member_name);
+  }
+  return ALL_GROUP_IDS.map(groupId => ({ groupId, names: [...byGroup.get(groupId)] }))
+    .filter(g => g.names.length > 0);
+}
+
 function buildRankings(rows) {
   const byGroup = new Map();
   for (const row of rows) {
@@ -142,6 +154,30 @@ export default async function handler(req, res) {
   const { groupId, global, allGroups, month } = req.query;
 
   try {
+    if (req.query.completion === 'true') {
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (req.method !== 'GET') return res.status(405).json({ error: 'GET만 지원합니다.' });
+      if (req.query.admin !== 'bbf-admin-2026') return res.status(403).json({ error: '운영자 모드에서 조회해 주세요.' });
+      const rows = await sql`
+        SELECT tl.group_id, tl.member_name
+        FROM tongdok_logs tl
+        WHERE tl.group_id = ANY(${ALL_GROUP_IDS}::text[])
+          AND tl.check_date = ANY(${rankingDates}::text[])
+          AND EXISTS (
+            SELECT 1 FROM group_members gm
+            WHERE gm.group_id = tl.group_id AND gm.name = tl.member_name
+          )
+        GROUP BY tl.group_id, tl.member_name
+        HAVING COUNT(DISTINCT tl.check_date) = ${TOTAL_150_DAYS}
+        ORDER BY tl.group_id, tl.member_name
+      `;
+      const groups = buildCompletionGroups(rows);
+      return res.status(200).json({
+        groups, total: groups.reduce((n, g) => n + g.names.length, 0),
+        readingDays: TOTAL_150_DAYS, updatedAt: new Date().toISOString()
+      });
+    }
+
     // 기존 운영자 링크와 동일한 오진입 방지 게이트. 실제 서버 인증은 아님.
     if (req.query.ranking === 'true') {
       res.setHeader('Cache-Control', 'no-store');
@@ -324,12 +360,17 @@ export default async function handler(req, res) {
       const settings = await getGroupSettings(sql, groupId);
       const checkLock = settings ? settings.check_lock === true : false;
 
-      return res.status(200).json({ members, logs, checkLock });
+      return res.status(200).json({ members, logs, checkLock, checkingSuspended: CHECKING_SUSPENDED });
     }
 
     // 3. 데이터 저장 및 변경 (POST)
     if (req.method === 'POST') {
       const { action } = req.body;
+
+      // 조장/운영자 PIN과 무관하게 전 조의 체크·취소를 서버에서 차단한다.
+      if (CHECKING_SUSPENDED && ['check', 'uncheck', 'unlock'].includes(action)) {
+        return res.status(409).json({ error: '성경통독 체크가 중단되었습니다. 기존 기록은 열람할 수 있습니다.', checkingSuspended: true });
+      }
 
       // [Action A] 조원 명단 등록/갱신
       if (action === 'register') {
